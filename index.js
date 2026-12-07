@@ -38,7 +38,7 @@ const RECRUITER_PLANS = {
 
 const SEEKER_PLANS = {
     free: { label: 'Free', monthlyApplicationLimit: 3 },
-    pro: { label: 'Pro', monthlyApplicationLimit: 30 },
+    pro: { label: 'Pro', monthlyApplicationLimit: 10 },
     premium: { label: 'Premium', monthlyApplicationLimit: Infinity },
 };
 
@@ -929,11 +929,11 @@ app.get('/public/jobs/:jobId/application', ...seekerOnly, async (req, res) => {
         return res.json({
             application: application
                 ? {
-                      id: application._id.toString(),
-                      status: application.status,
-                      createdAt: toIsoDate(application.createdAt),
-                      updatedAt: toIsoDate(application.updatedAt),
-                  }
+                    id: application._id.toString(),
+                    status: application.status,
+                    createdAt: toIsoDate(application.createdAt),
+                    updatedAt: toIsoDate(application.updatedAt),
+                }
                 : null,
         });
     } catch (error) {
@@ -1068,9 +1068,9 @@ app.get('/public/applications', ...seekerOnly, async (req, res) => {
                     updatedAt: toIsoDate(doc.updatedAt),
                     job: job
                         ? toPublicJob(
-                              job,
-                              findCompanyForJob(job, companyMaps)
-                          )
+                            job,
+                            findCompanyForJob(job, companyMaps)
+                        )
                         : null,
                 };
             }),
