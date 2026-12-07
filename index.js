@@ -1112,6 +1112,43 @@ app.get('/jobs/:jobId', ...recruiterOnly, async (req, res) => {
         return handleError(res, error);
     }
 });
+
+app.get('/jobs/:jobId/applicants', ...recruiterOnly, async (req, res) => {
+    try {
+        const job = await jobs.findOne(
+            jobFilter(req.recruiter.id, req.params.jobId)
+        );
+
+        if (!job) {
+            return res.status(404).json({ error: "We couldn't find that job." });
+        }
+
+        const jobId = job._id.toString();
+        const docs = await applications
+            .find({ jobId: { $in: idVariants(jobId) } })
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        return res.json({
+            jobId,
+            jobTitle: trimmed(job.title) || 'Untitled job',
+            total: docs.length,
+            applicants: docs.map((doc) => ({
+                id: doc._id.toString(),
+                seekerId: toText(doc.seekerId),
+                name: toText(doc.seekerName) || 'Candidate',
+                email: toText(doc.seekerEmail) || null,
+                coverLetter: toText(doc.coverLetter) || null,
+                status: toApplicationStatus(doc.status),
+                createdAt: toIsoDate(doc.createdAt),
+                updatedAt: toIsoDate(doc.updatedAt),
+            })),
+        });
+    } catch (error) {
+        return handleError(res, error);
+    }
+});
+
 app.get('/workspace', ...recruiterOnly, async (req, res) => {
     try {
         res.json(await getWorkspace(req.recruiter.id));
