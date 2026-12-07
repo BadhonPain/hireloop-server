@@ -28,11 +28,18 @@ const database = connectDB.db('hireloop-db');
 const users = database.collection('user');
 const jobs = database.collection('job');
 const companies = database.collection('company');
+const applications = database.collection('application');
 
 const RECRUITER_PLANS = {
     free: { label: 'Free', activeJobLimit: 3 },
     growth: { label: 'Growth', activeJobLimit: 10 },
     enterprise: { label: 'Enterprise', activeJobLimit: 50 },
+};
+
+const SEEKER_PLANS = {
+    free: { label: 'Free', monthlyApplicationLimit: 3 },
+    pro: { label: 'Pro', monthlyApplicationLimit: 30 },
+    premium: { label: 'Premium', monthlyApplicationLimit: Infinity },
 };
 
 const JOB_TYPES = ['full-time', 'part-time', 'remote', 'contract', 'internship'];
@@ -49,6 +56,15 @@ const PUBLIC_JOB_PAGE_SIZE = 9;
 
 function isRecruiterPlan(value) {
     return typeof value === 'string' && Object.hasOwn(RECRUITER_PLANS, value);
+}
+
+function isSeekerPlan(value) {
+    return typeof value === 'string' && Object.hasOwn(SEEKER_PLANS, value);
+}
+
+function getStartOfMonth() {
+    const now = new Date();
+    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
 }
 
 function idVariants(id) {
@@ -127,6 +143,10 @@ function toJobType(value) {
 
 function toCurrency(value) {
     return CURRENCIES.includes(value) ? value : 'USD';
+}
+
+function toApplicationStatus(value) {
+    return APPLICATION_STATUSES.includes(value) ? value : 'applied';
 }
 
 function toJobLocation(value) {
@@ -760,7 +780,37 @@ async function resolveRecruiter(req, res, next) {
     return next();
 }
 
+async function resolveSeeker(req, res, next) {
+    const userId = req.get('x-user-id');
+
+    if (!userId) {
+        return res.status(401).json({ error: 'Missing user id.' });
+    }
+
+    const user = await users.findOne(idFilter(userId));
+
+    if (!user) {
+        return res.status(401).json({ error: 'User not found.' });
+    }
+
+    if (user.role !== 'seeker') {
+        return res
+            .status(403)
+            .json({ error: 'Only job seeker accounts can apply to jobs.' });
+    }
+
+    req.seeker = {
+        id: user._id.toString(),
+        email: user.email,
+        name: user.name,
+        plan: isSeekerPlan(user.plan) ? user.plan : 'free',
+    };
+
+    return next();
+}
+
 const recruiterOnly = [requireApiSecret, resolveRecruiter];
+const seekerOnly = [requireApiSecret, resolveSeeker];
 
 function handleError(res, error) {
     console.error(error);
@@ -860,6 +910,108 @@ app.get('/public/jobs/:jobId', async (req, res) => {
             similarJobs: similarDocs.map((similar) =>
                 toPublicJob(similar, findCompanyForJob(similar, similarMaps))
             ),
+        });
+    } catch (error) {
+        return handleError(res, error);
+    }
+});
+
+app.get('/public/jobs/:jobId/application', ...seekerOnly, async (req, res) => {
+    try {
+        const application = await applications.findOne(
+            {
+                jobId: req.params.jobId,
+                seekerId: req.seeker.id,
+            },
+            { projection: { status: 1, createdAt: 1, updatedAt: 1 } }
+        );
+
+        return res.json({
+            application: application
+                ? {
+                      id: application._id.toString(),
+                      status: application.status,
+                      createdAt: toIsoDate(application.createdAt),
+                      updatedAt: toIsoDate(application.updatedAt),
+                  }
+                : null,
+        });
+    } catch (error) {
+        return handleError(res, error);
+    }
+});
+
+app.post('/public/jobs/:jobId/apply', ...seekerOnly, async (req, res) => {
+    try {
+        const job = await jobs.findOne({
+            ...idFilter(req.params.jobId),
+            status: 'active',
+        });
+
+        if (!job) {
+            return res.status(404).json({ error: "We couldn't find that job." });
+        }
+
+        const deadline = toIsoDate(job.deadline);
+
+        if (deadline && new Date(deadline).getTime() < Date.now()) {
+            return res.status(409).json({
+                error: 'Applications for this role have closed.',
+            });
+        }
+
+        const existing = await applications.findOne({
+            jobId: job._id.toString(),
+            seekerId: req.seeker.id,
+        });
+
+        if (existing) {
+            return res.status(409).json({
+                error: 'You have already applied to this job.',
+            });
+        }
+
+        const plan = SEEKER_PLANS[req.seeker.plan];
+        const usedThisMonth = await applications.countDocuments({
+            seekerId: req.seeker.id,
+            createdAt: { $gte: getStartOfMonth() },
+        });
+
+        if (
+            Number.isFinite(plan.monthlyApplicationLimit) &&
+            usedThisMonth >= plan.monthlyApplicationLimit
+        ) {
+            return res.status(403).json({
+                error: `You've reached the ${plan.label} plan limit of ${plan.monthlyApplicationLimit} applications this month. Upgrade your plan to apply to more roles.`,
+            });
+        }
+
+        const coverLetter = trimmed(req.body?.coverLetter).slice(0, 5000);
+        const now = new Date();
+        const result = await applications.insertOne({
+            jobId: job._id.toString(),
+            recruiterId:
+                job.recruiterId?.toString?.() ?? job.recruiterId ?? null,
+            seekerId: req.seeker.id,
+            seekerName: req.seeker.name,
+            seekerEmail: req.seeker.email,
+            jobTitle: trimmed(job.title) || 'Untitled job',
+            companyName: toJobCompanyName(job.company),
+            coverLetter: coverLetter || null,
+            status: 'applied',
+            createdAt: now,
+            updatedAt: now,
+        });
+
+        await jobs.updateOne(
+            { _id: job._id },
+            { $inc: { applicantsCount: 1 }, $set: { updatedAt: now } }
+        );
+
+        return res.status(201).json({
+            applicationId: result.insertedId.toString(),
+            status: 'applied',
+            message: `Your application for "${trimmed(job.title) || 'this role'}" was submitted.`,
         });
     } catch (error) {
         return handleError(res, error);
