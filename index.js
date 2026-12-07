@@ -26,6 +26,7 @@ export async function connectToMongoDB() {
 const connectDB = await connectToMongoDB();
 const database = connectDB.db('hireloop-db');
 const users = database.collection('user');
+const stripeBilling = database.collection('stripeBilling');
 const jobs = database.collection('job');
 const companies = database.collection('company');
 const applications = database.collection('application');
@@ -38,7 +39,7 @@ const RECRUITER_PLANS = {
 
 const SEEKER_PLANS = {
     free: { label: 'Free', monthlyApplicationLimit: 3 },
-    pro: { label: 'Pro', monthlyApplicationLimit: 10 },
+    pro: { label: 'Pro', monthlyApplicationLimit: 30 },
     premium: { label: 'Premium', monthlyApplicationLimit: Infinity },
 };
 
@@ -821,6 +822,131 @@ function handleError(res, error) {
 
 app.get('/', (req, res) => {
     res.send('Welcome to Hireloop !');
+});
+
+app.post('/billing/seeker-plan', requireApiSecret, async (req, res) => {
+    try {
+        const userId = trimmed(req.body?.userId);
+        const plan = req.body?.plan;
+        const customerId =
+            req.body?.customerId === null ? null : trimmed(req.body?.customerId);
+        const subscriptionId = trimmed(req.body?.subscriptionId);
+        const subscriptionStatus = trimmed(req.body?.subscriptionStatus);
+        const eventId = trimmed(req.body?.eventId);
+        const eventCreated = req.body?.eventCreated;
+        const validStatuses = [
+            'active',
+            'trialing',
+            'past_due',
+            'canceled',
+            'unpaid',
+            'incomplete',
+            'incomplete_expired',
+            'paused',
+        ];
+
+        if (
+            !userId ||
+            !isSeekerPlan(plan) ||
+            !subscriptionId.startsWith('sub_') ||
+            (customerId !== null && !customerId.startsWith('cus_')) ||
+            !validStatuses.includes(subscriptionStatus) ||
+            !eventId.startsWith('evt_') ||
+            !Number.isSafeInteger(eventCreated) ||
+            eventCreated <= 0 ||
+            (plan !== 'free' &&
+                !['active', 'trialing'].includes(subscriptionStatus)) ||
+            (plan === 'free' &&
+                ['active', 'trialing'].includes(subscriptionStatus))
+        ) {
+            return res.status(400).json({ error: 'Invalid seeker plan update.' });
+        }
+
+        const user = await users.findOne(idFilter(userId), {
+            projection: { role: 1 },
+        });
+
+        if (!user) {
+            return res.status(404).json({ error: 'User not found.' });
+        }
+
+        if (user.role !== 'seeker') {
+            return res
+                .status(403)
+                .json({ error: 'Only job seeker accounts can change this plan.' });
+        }
+
+        let updated = false;
+        let stale = false;
+        const session = client.startSession();
+
+        try {
+            await session.withTransaction(async () => {
+                updated = false;
+                stale = false;
+
+                const billingState = await stripeBilling.findOne(
+                    { _id: user._id.toString() },
+                    { session }
+                );
+
+                if (
+                    plan === 'free' &&
+                    billingState?.stripeSubscriptionId &&
+                    billingState.stripeSubscriptionId !== subscriptionId
+                ) {
+                    stale = true;
+                    return;
+                }
+
+                if (
+                    typeof billingState?.stripeEventCreated === 'number' &&
+                    (billingState.stripeEventCreated > eventCreated ||
+                        (billingState.stripeEventCreated === eventCreated &&
+                            billingState.stripeEventId >= eventId))
+                ) {
+                    stale = true;
+                    return;
+                }
+
+                const result = await users.updateOne(
+                    { _id: user._id, role: 'seeker' },
+                    { $set: { plan, updatedAt: new Date() } },
+                    { session }
+                );
+
+                if (result.matchedCount !== 1) {
+                    throw new Error('Seeker account disappeared during plan update.');
+                }
+
+                await stripeBilling.updateOne(
+                    { _id: user._id.toString() },
+                    {
+                        $set: {
+                            userId: user._id.toString(),
+                            plan,
+                            customerId,
+                            subscriptionId,
+                            subscriptionStatus,
+                            eventCreated,
+                            eventId,
+                            updatedAt: new Date(),
+                        },
+                        $setOnInsert: { createdAt: new Date() },
+                    },
+                    { upsert: true, session }
+                );
+
+                updated = true;
+            });
+        } finally {
+            await session.endSession();
+        }
+
+        return res.json({ updated, stale });
+    } catch (error) {
+        return handleError(res, error);
+    }
 });
 
 app.get('/users', async (req, res) => {
