@@ -38,6 +38,14 @@ const RECRUITER_PLANS = {
 const JOB_TYPES = ['full-time', 'part-time', 'remote', 'contract', 'internship'];
 const JOB_STATUSES = ['active', 'draft', 'closed'];
 const CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'AUD', 'INR'];
+const APPLICATION_STATUSES = [
+    'applied',
+    'under-review',
+    'shortlisted',
+    'rejected',
+    'offered',
+];
+const PUBLIC_JOB_PAGE_SIZE = 9;
 
 function isRecruiterPlan(value) {
     return typeof value === 'string' && Object.hasOwn(RECRUITER_PLANS, value);
@@ -158,6 +166,358 @@ function toJobCompanyName(value) {
     }
 
     return null;
+}
+
+function queryValue(value) {
+    return Array.isArray(value) ? value[0] : value;
+}
+
+function queryString(value) {
+    const raw = queryValue(value);
+    return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function queryList(value) {
+    const values = Array.isArray(value) ? value : [value];
+
+    return [
+        ...new Set(
+            values
+                .flatMap((item) => (typeof item === 'string' ? item.split(',') : []))
+                .map((item) => item.trim())
+                .filter(Boolean)
+        ),
+    ];
+}
+
+function queryNumber(value) {
+    const raw = queryString(value);
+
+    if (!raw) {
+        return null;
+    }
+
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : null;
+}
+
+function escapeRegExp(value) {
+    return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function containsRegex(value) {
+    return { $regex: escapeRegExp(value), $options: 'i' };
+}
+
+function toText(value) {
+    if (typeof value === 'string') {
+        return value.trim();
+    }
+
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        return String(value);
+    }
+
+    return '';
+}
+
+function toPublicCompany(company, fallback = null) {
+    const name = toText(company?.name) || toText(fallback?.name);
+
+    if (!company && !name) {
+        return null;
+    }
+
+    return {
+        id: company?._id?.toString() ?? (fallback?.id ?? null),
+        name: name || 'Company',
+        industry: toText(company?.industry) || null,
+        location: getCompanyLocation(company?.location),
+        logo: toText(company?.logoUrl ?? company?.logo) || null,
+        website: toText(company?.websiteUrl ?? company?.website) || null,
+        employeeCount: toText(company?.employeeCount ?? company?.employees) || null,
+        description: toText(company?.description ?? company?.about) || null,
+        status: normalizeCompanyStatus(company?.status ?? fallback?.status),
+    };
+}
+
+function toPublicJob(job, companyDoc) {
+    const fallbackCompany =
+        job.company && typeof job.company === 'object' ? job.company : null;
+    const company = toPublicCompany(companyDoc, fallbackCompany);
+    const deadline = toIsoDate(job.deadline);
+
+    return {
+        id: job._id.toString(),
+        title: trimmed(job.title) || 'Untitled job',
+        category: trimmed(job.category) || 'Other',
+        type: toJobType(job.type),
+        status: JOB_STATUSES.includes(job.status) ? job.status : 'draft',
+        applicantsCount: toNumberOrNull(job.applicantsCount) ?? 0,
+        createdAt: toIsoDate(job.createdAt) ?? '',
+        deadline,
+        isExpired: deadline ? new Date(deadline).getTime() < Date.now() : false,
+        location: toJobLocation(job.location),
+        salary: toJobSalary(job.salary),
+        companyName: company?.name ?? toJobCompanyName(job.company),
+        company,
+        responsibilities: trimmed(job.responsibilities),
+        requirements: trimmed(job.requirements),
+        benefits: trimmed(job.benefits) || null,
+    };
+}
+
+async function loadCompaniesForJobs(jobDocs) {
+    const ids = [];
+    const names = [];
+
+    for (const job of jobDocs) {
+        const company = job.company;
+
+        if (!company || typeof company !== 'object') {
+            continue;
+        }
+
+        const id = toText(company.id);
+        if (id && ObjectId.isValid(id)) {
+            ids.push(new ObjectId(id));
+        }
+
+        const name = toText(company.name);
+        if (name) {
+            names.push(name);
+        }
+    }
+
+    if (ids.length === 0 && names.length === 0) {
+        return { byId: new Map(), byName: new Map() };
+    }
+
+    const filters = [];
+
+    if (ids.length > 0) {
+        filters.push({ _id: { $in: ids } });
+    }
+
+    if (names.length > 0) {
+        filters.push({ name: { $in: names } });
+    }
+
+    const docs = await companies.find({ $or: filters }).toArray();
+    const byId = new Map();
+    const byName = new Map();
+
+    for (const doc of docs) {
+        if (doc._id) {
+            byId.set(doc._id.toString(), doc);
+        }
+
+        const name = toText(doc.name).toLowerCase();
+        if (name) {
+            byName.set(name, doc);
+        }
+    }
+
+    return { byId, byName };
+}
+
+function findCompanyForJob(job, maps) {
+    const company = job.company;
+
+    if (!company || typeof company !== 'object') {
+        return null;
+    }
+
+    const id = toText(company.id);
+    if (id && maps.byId.has(id)) {
+        return maps.byId.get(id);
+    }
+
+    const name = toText(company.name).toLowerCase();
+    if (name && maps.byName.has(name)) {
+        return maps.byName.get(name);
+    }
+
+    return null;
+}
+
+function buildPublicJobFilter(query) {
+    const conditions = [{ status: 'active' }];
+    const keyword = queryString(query.q);
+
+    if (keyword) {
+        const rx = containsRegex(keyword);
+        conditions.push({
+            $or: [
+                { title: rx },
+                { category: rx },
+                { type: rx },
+                { 'company.name': rx },
+                { 'location.city': rx },
+                { 'location.country': rx },
+                { responsibilities: rx },
+                { requirements: rx },
+                { benefits: rx },
+            ],
+        });
+    }
+
+    const location = queryString(query.location);
+
+    if (location) {
+        const rx = containsRegex(location);
+        conditions.push({
+            $or: [
+                { 'location.city': rx },
+                { 'location.country': rx },
+                { 'company.name': rx },
+            ],
+        });
+    }
+
+    const types = queryList(query.type).filter((type) => JOB_TYPES.includes(type));
+
+    if (types.length > 0) {
+        conditions.push({ type: { $in: types } });
+    }
+
+    const categories = queryList(query.category);
+
+    if (categories.length > 0) {
+        conditions.push({ category: { $in: categories } });
+    }
+
+    const remote = queryString(query.remote).toLowerCase();
+
+    if (['true', '1', 'on', 'yes'].includes(remote)) {
+        conditions.push({ 'location.remote': true });
+    }
+
+    const minSalary = queryNumber(query.minSalary);
+
+    if (minSalary !== null && minSalary > 0) {
+        conditions.push({
+            $or: [
+                { 'salary.min': { $gte: minSalary } },
+                { 'salary.max': { $gte: minSalary } },
+            ],
+        });
+    }
+
+    const postedWithin = queryNumber(query.postedWithin);
+
+    if (postedWithin !== null && postedWithin > 0) {
+        conditions.push({
+            createdAt: {
+                $gte: new Date(
+                    Date.now() - postedWithin * 24 * 60 * 60 * 1000
+                ),
+            },
+        });
+    }
+
+    return conditions.length === 1 ? conditions[0] : { $and: conditions };
+}
+
+function getPublicJobSort(value) {
+    switch (queryString(value)) {
+        case 'oldest':
+            return { createdAt: 1 };
+        case 'salary-high':
+            return { 'salary.max': -1, createdAt: -1 };
+        case 'salary-low':
+            return { 'salary.min': 1, createdAt: -1 };
+        case 'title':
+            return { title: 1, createdAt: -1 };
+        default:
+            return { createdAt: -1 };
+    }
+}
+
+async function getPublicJobFacets() {
+    const [categoryRows, typeRows, locationRows, remoteCount, total] =
+        await Promise.all([
+            jobs
+                .aggregate([
+                    { $match: { status: 'active' } },
+                    { $group: { _id: '$category', count: { $sum: 1 } } },
+                    { $sort: { count: -1, _id: 1 } },
+                ])
+                .toArray(),
+            jobs
+                .aggregate([
+                    { $match: { status: 'active' } },
+                    { $group: { _id: '$type', count: { $sum: 1 } } },
+                    { $sort: { count: -1, _id: 1 } },
+                ])
+                .toArray(),
+            jobs
+                .aggregate([
+                    {
+                        $match: {
+                            status: 'active',
+                            'location.city': { $exists: true, $nin: ['', null] },
+                        },
+                    },
+                    {
+                        $group: {
+                            _id: {
+                                city: '$location.city',
+                                country: '$location.country',
+                            },
+                            count: { $sum: 1 },
+                        },
+                    },
+                    { $sort: { count: -1 } },
+                    { $limit: 20 },
+                ])
+                .toArray(),
+            jobs.countDocuments({ status: 'active', 'location.remote': true }),
+            jobs.countDocuments({ status: 'active' }),
+        ]);
+
+    return {
+        total,
+        remoteCount,
+        categories: categoryRows
+            .map((row) => ({ value: toText(row._id), count: row.count }))
+            .filter((row) => row.value),
+        types: typeRows
+            .map((row) => ({ value: toJobType(row._id), count: row.count }))
+            .filter((row) => row.value),
+        locations: locationRows
+            .map((row) => ({
+                value: [toText(row._id?.city), toText(row._id?.country)]
+                    .filter(Boolean)
+                    .join(', '),
+                count: row.count,
+            }))
+            .filter((row) => row.value),
+    };
+}
+
+async function getPublicStats() {
+    const [
+        activeJobs,
+        registeredCompanyCount,
+        hiringCompanyNames,
+        seekerCount,
+    ] = await Promise.all([
+        jobs.countDocuments({ status: 'active' }),
+        companies.countDocuments({
+            $or: [{ status: 'approved' }, { status: { $exists: false } }],
+        }),
+        jobs.distinct('company.name', { status: 'active' }),
+        users.countDocuments({ role: 'seeker' }),
+    ]);
+
+    const hiringCompanyCount = hiringCompanyNames.filter(Boolean).length;
+
+    return {
+        activeJobs,
+        companies: Math.max(registeredCompanyCount, hiringCompanyCount),
+        seekers: seekerCount,
+    };
 }
 
 function toRecruiterJob(job) {
@@ -423,6 +783,89 @@ app.get('/users', async (req, res) => {
     }
 });
 
+// public job discovery api's
+app.get('/public/jobs', async (req, res) => {
+    try {
+        const filter = buildPublicJobFilter(req.query);
+        const page = Math.max(1, Math.floor(queryNumber(req.query.page) ?? 1));
+        const pageSize = Math.min(
+            50,
+            Math.max(
+                1,
+                Math.floor(queryNumber(req.query.limit) ?? PUBLIC_JOB_PAGE_SIZE)
+            )
+        );
+
+        const total = await jobs.countDocuments(filter);
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        const safePage = Math.min(page, totalPages);
+
+        const docs = await jobs
+            .find(filter)
+            .sort(getPublicJobSort(req.query.sort))
+            .skip((safePage - 1) * pageSize)
+            .limit(pageSize)
+            .toArray();
+
+        const [companyMaps, facets, stats] = await Promise.all([
+            loadCompaniesForJobs(docs),
+            getPublicJobFacets(),
+            getPublicStats(),
+        ]);
+
+        return res.json({
+            jobs: docs.map((job) =>
+                toPublicJob(job, findCompanyForJob(job, companyMaps))
+            ),
+            total,
+            page: safePage,
+            pageSize,
+            totalPages,
+            facets,
+            stats,
+        });
+    } catch (error) {
+        return handleError(res, error);
+    }
+});
+
+app.get('/public/jobs/:jobId', async (req, res) => {
+    try {
+        const job = await jobs.findOne({
+            ...idFilter(req.params.jobId),
+            status: 'active',
+        });
+
+        if (!job) {
+            return res.status(404).json({ error: "We couldn't find that job." });
+        }
+
+        const similarDocs = await jobs
+            .find({
+                status: 'active',
+                category: job.category,
+                _id: { $ne: job._id },
+            })
+            .sort({ createdAt: -1 })
+            .limit(3)
+            .toArray();
+
+        const [companyMaps, similarMaps] = await Promise.all([
+            loadCompaniesForJobs([job]),
+            loadCompaniesForJobs(similarDocs),
+        ]);
+
+        return res.json({
+            job: toPublicJob(job, findCompanyForJob(job, companyMaps)),
+            similarJobs: similarDocs.map((similar) =>
+                toPublicJob(similar, findCompanyForJob(similar, similarMaps))
+            ),
+        });
+    } catch (error) {
+        return handleError(res, error);
+    }
+});
+
 // job related api's
 app.get('/jobs', ...recruiterOnly, async (req, res) => {
     try {
@@ -454,7 +897,6 @@ app.get('/jobs/:jobId', ...recruiterOnly, async (req, res) => {
         return handleError(res, error);
     }
 });
-
 app.get('/workspace', ...recruiterOnly, async (req, res) => {
     try {
         res.json(await getWorkspace(req.recruiter.id));
