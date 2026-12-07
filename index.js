@@ -1047,6 +1047,15 @@ app.get('/public/applications', ...seekerOnly, async (req, res) => {
             jobDocs.map((job) => [job._id.toString(), job])
         );
 
+        const plan = SEEKER_PLANS[req.seeker.plan];
+        const applicationsUsed = await applications.countDocuments({
+            seekerId: req.seeker.id,
+            createdAt: { $gte: getStartOfMonth() },
+        });
+        const applicationLimit = Number.isFinite(plan.monthlyApplicationLimit)
+            ? plan.monthlyApplicationLimit
+            : null;
+
         return res.json({
             applications: docs.map((doc) => {
                 const job = jobsById.get(toText(doc.jobId)) ?? null;
@@ -1075,6 +1084,14 @@ app.get('/public/applications', ...seekerOnly, async (req, res) => {
                 };
             }),
             total: docs.length,
+            plan: req.seeker.plan,
+            planLabel: plan.label,
+            applicationLimit,
+            applicationsUsed,
+            applicationsRemaining:
+                applicationLimit === null
+                    ? null
+                    : Math.max(0, applicationLimit - applicationsUsed),
         });
     } catch (error) {
         return handleError(res, error);
