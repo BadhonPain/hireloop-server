@@ -1018,6 +1018,69 @@ app.post('/public/jobs/:jobId/apply', ...seekerOnly, async (req, res) => {
     }
 });
 
+app.get('/public/applications', ...seekerOnly, async (req, res) => {
+    try {
+        const filter = { seekerId: req.seeker.id };
+        const jobId = queryString(req.query.jobId);
+
+        if (jobId) {
+            filter.jobId = jobId;
+        }
+
+        const docs = await applications
+            .find(filter)
+            .sort({ createdAt: -1 })
+            .toArray();
+
+        const jobObjectIds = [
+            ...new Set(docs.map((doc) => toText(doc.jobId)).filter(Boolean)),
+        ]
+            .filter((id) => ObjectId.isValid(id))
+            .map((id) => new ObjectId(id));
+
+        const jobDocs = jobObjectIds.length
+            ? await jobs.find({ _id: { $in: jobObjectIds } }).toArray()
+            : [];
+
+        const companyMaps = await loadCompaniesForJobs(jobDocs);
+        const jobsById = new Map(
+            jobDocs.map((job) => [job._id.toString(), job])
+        );
+
+        return res.json({
+            applications: docs.map((doc) => {
+                const job = jobsById.get(toText(doc.jobId)) ?? null;
+
+                return {
+                    id: doc._id.toString(),
+                    jobId: toText(doc.jobId),
+                    jobTitle:
+                        toText(doc.jobTitle) ||
+                        trimmed(job?.title) ||
+                        'Untitled job',
+                    companyName:
+                        toText(doc.companyName) ||
+                        toJobCompanyName(job?.company) ||
+                        null,
+                    status: toApplicationStatus(doc.status),
+                    coverLetter: toText(doc.coverLetter) || null,
+                    createdAt: toIsoDate(doc.createdAt),
+                    updatedAt: toIsoDate(doc.updatedAt),
+                    job: job
+                        ? toPublicJob(
+                              job,
+                              findCompanyForJob(job, companyMaps)
+                          )
+                        : null,
+                };
+            }),
+            total: docs.length,
+        });
+    } catch (error) {
+        return handleError(res, error);
+    }
+});
+
 // job related api's
 app.get('/jobs', ...recruiterOnly, async (req, res) => {
     try {
